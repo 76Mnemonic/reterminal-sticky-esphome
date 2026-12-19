@@ -1,0 +1,797 @@
+# reTerminal Sticky (ESPHome, esphome/sticky.yaml) – dane dla ekranów urządzenia.
+# Sticky czyta atrybuty tych czujników przez API ESPHome i sam rysuje ekrany.
+# Atrybuty zaczynają się od "#", żeby HA zostawił je jako tekst (bez "#" HA zamieniłby JSON
+# na słownik, a ESPHome dostałby wtedy zapis Pythona zamiast JSON).
+#
+# sensor.sticky_pilot – kafelki pilota: encje z etykietą „Sticky”, pogrupowane w strefy (piętra HA)
+#   z: [{f: id piętra, n: nazwa, c: liczba kafelków, r: liczba pomieszczeń, w: ile włączonych}]
+#   p: [{f: piętro, i: id obszaru, n: nazwa pomieszczenia, c: kafelki, w: włączone, pr: problemy,
+#        tp: temperatura „21,3°”, wi: wilgotność „45%”}]
+#   k: [{e: encja, f: piętro, i: id obszaru, a: pomieszczenie, n: nazwa, s: stan do wyświetlenia,
+#        t: t=przełącz / r=uruchom / v=odkurzacz (start lub powrót do bazy) / c=roleta (góra/stop/dół)
+#           / h=głowica (okienko: temperatura, tryb) / n=nawilżacz (okienko: wł/wył, tryb, cel)
+#           / i=tylko informacja,
+#        o: 1 = włączone (odkurzacz: sprząta albo wraca; głowica: grzeje),
+#        okienko: b = jasność % (tylko światła ściemniane; przytrzymanie kafelka),
+#        głowica: tc/tt temperatura teraz/cel, m tryb, mn/mx/ks zakres i krok, ml/mp tryby HA/nazwy,
+#        nawilżacz: m tryb, hc wilgotność teraz, hu cel (-1 = brak), mn/mx, ml/mp tryby (bez „Off”)}]
+# sensor.sticky_dom – ekran główny: pogoda, alarm, okna, światła, śmieci, najbliższe wydarzenie
+# sensor.sticky_listy – listy zakupy (todo.lista_zakupow) i zadania (todo.zadania) z pozycjami
+# sensor.sticky_dzwonek – ostatni dzwonek (furtka Eufy / drzwi Reolink) i adres zdjęcia (stan, nie atrybut)
+sticky:
+
+  template:
+    - sensor:
+        - name: "Sticky pilot"
+          unique_id: sticky_pilot
+          icon: mdi:gesture-tap-button
+          state: "{{ label_entities('sticky') | count }}"
+          attributes:
+            kafelki: >-
+              {%- set _minuta = now().minute -%}
+              {#- Strefy: piętra domu (z podziałem na pomieszczenia), a obszary z piętra „Posesja”
+                  (domek, domek narzędziowy, wiata, taras…) jako osobne strefy, jak w plan-domu -#}
+              {%- set kolejnosc = ['parter', 'schody', 'i_pietro', 'strych', 'wiata_garazowa', 'domek_narzedziowy', 'ogrodzenie', 'taras', 'domek'] -%}
+              {%- set ns = namespace(k=[], z=[]) -%}
+              {#- Stany odkurzaczy (vacuum.* i sensor statusu odkurzacza) po polsku -#}
+              {%- set stany = {'docked': 'w stacji', 'cleaning': 'sprząta', 'returning': 'wraca do bazy', 'paused': 'pauza', 'idle': 'czeka', 'error': 'błąd', 'charging': 'ładuje', 'charged': 'naładowany', 'fully_charged': 'naładowany', 'drying': 'suszy', 'self_cleaning': 'czyści się', 'washing': 'myje', 'ready': 'gotowy', 'mop_washing': 'myje mop', 'mop_washing_paused': 'pauza', 'self_clean_cleaning': 'samoczyszczenie', 'self_clean_deep_cleaning': 'głębokie czyszczenie', 'self_clean_rinsing': 'płukanie', 'self_clean_dehydrating': 'osuszanie', 'ventilating': 'wietrzenie', 'dusting_mode': 'odkurzanie'} -%}
+              {#- Krótkie nazwy tylko dla pilota (nazwy encji w HA zostają bez zmian) -#}
+              {%- set krotkie = {
+                'light.biuro_lampka': 'Lampka na biurku',
+                'switch.biuro_swiatlo': 'Światło',
+                'light.salon_led_karnisz': 'LED karnisz',
+                'switch.salon_kominek_lewy': 'Kominek lewy',
+                'switch.salon_kominek_prawy': 'Kominek prawy',
+                'switch.salon_kominek_oba': 'Kominek (oba)',
+                'switch.kuchnia_swiatlo_glowne': 'Światło główne',
+                'light.kuchnia_led_lewy': 'LED lewy',
+                'light.kuchnia_led_prawy': 'LED prawy',
+                'humidifier.sypialnia_nawilzacz': 'Nawilżacz',
+                'sensor.roborock_status': 'Roborock',
+                'switch.lazienka_wentylacja': 'Wentylacja'
+              } -%}
+              {#- Przełączniki zbiorcze (sterują innymi kafelkami) – nie liczą się do „ile świeci” -#}
+              {%- set zbiorcze = ['switch.salon_kominek_oba'] -%}
+              {%- for e in label_entities('sticky') -%}
+                {%- set d = e.split('.')[0] -%}
+                {%- set st = states(e) -%}
+                {%- set f = floor_id(e) or 'inne' -%}
+                {%- if f == 'posesja' -%}{%- set f = area_id(e) -%}{%- endif -%}
+                {%- set pok = area_name(e) or '' -%}
+                {%- set parts = (state_attr(e, 'friendly_name') or e).split(' / ') -%}
+                {%- if parts | length > 1 and parts[0] is match('^(P[0-9]+|00)$') -%}{%- set parts = parts[1:] -%}{%- endif -%}
+                {%- if parts | length > 1 and parts[0] == pok -%}{%- set parts = parts[1:] -%}{%- endif -%}
+                {%- set nazwa = krotkie.get(e, parts | join(' / ')) -%}
+                {#- „Głowica termostatyczna / Kanapa” → „Grzejnik kanapa”, sama głowica → „Grzejnik” -#}
+                {%- if d == 'climate' and e not in krotkie -%}
+                  {%- set nazwa = ('Grzejnik ' ~ (parts[1:] | join(' ') | lower)) | trim -%}
+                {%- endif -%}
+                {%- set typ = 't' if d in ['light', 'switch', 'fan', 'input_boolean'] else ('r' if d in ['scene', 'script'] else ('v' if d == 'vacuum' else ('c' if d == 'cover' else ('h' if d == 'climate' else ('n' if d == 'humidifier' else 'i'))))) -%}
+                {%- set on = st in ['on', 'open', 'opening', 'playing', 'unlocked', 'cleaning', 'returning'] -%}
+                {#- Głowica: „włączona” (ciemny kafelek) = grzeje teraz (TRVZB podaje hvac_action, Aqara E1 nie) -#}
+                {%- if d == 'climate' -%}{%- set on = state_attr(e, 'hvac_action') == 'heating' -%}{%- endif -%}
+                {#- Okienko na Sticky: dodatkowe pola dla świateł ściemnianych, głowic i nawilżaczy -#}
+                {%- set ex = {} -%}
+                {%- if st in ['unavailable', 'unknown'] -%}{%- set s = 'niedostępne' -%}
+                {%- elif d == 'climate' -%}
+                  {%- set tc = state_attr(e, 'current_temperature') -%}
+                  {%- set tt = state_attr(e, 'temperature') -%}
+                  {%- set s = ((tc | round(1) | string | replace('.', ',') ~ '°') if tc is number else '–') ~ ((' → ' ~ (tt | round(1) | string | replace('.', ',')) ~ '°') if (tt is number and st != 'off') else (' wył.' if st == 'off' else '')) -%}
+                  {#- ml: tryby HA, mp: ich nazwy na przyciskach okienka -#}
+                  {%- set tryby = {'off': 'Wyłącz', 'heat': 'Grzanie', 'auto': 'Auto'} -%}
+                  {%- set ml = state_attr(e, 'hvac_modes') or [] -%}
+                  {%- set mp = namespace(l=[]) -%}
+                  {%- for m in ml -%}{%- set mp.l = mp.l + [tryby.get(m, m)] -%}{%- endfor -%}
+                  {%- set ex = {'tc': tc if tc is number else -100, 'tt': tt if tt is number else 20, 'm': st,
+                                'mn': state_attr(e, 'min_temp') or 5, 'mx': state_attr(e, 'max_temp') or 30,
+                                'ks': state_attr(e, 'target_temp_step') or 0.5, 'ml': ml, 'mp': mp.l} -%}
+                {%- elif d == 'humidifier' -%}
+                  {%- set tryby = {'Auto': 'Auto', 'Low': 'Niski', 'Mid': 'Średni', 'High': 'Wysoki', 'Fav': 'Ulubiony', 'Favorite': 'Ulubiony', 'Sleep': 'Nocny', 'Silent': 'Cichy'} -%}
+                  {%- set hc = state_attr(e, 'current_humidity') -%}
+                  {%- set md = state_attr(e, 'mode') or '' -%}
+                  {%- set s = (('WŁ ' ~ (tryby.get(md, md) | lower)) if on else 'WYŁ') ~ ((' ' ~ hc ~ '%') if hc is number else '') -%}
+                  {#- Tryb „Off” pomijamy – od tego jest przycisk Wyłącz -#}
+                  {%- set ml = (state_attr(e, 'available_modes') or []) | reject('eq', 'Off') | list -%}
+                  {%- set mp = namespace(l=[]) -%}
+                  {%- for m in ml -%}{%- set mp.l = mp.l + [tryby.get(m, m)] -%}{%- endfor -%}
+                  {%- set ex = {'m': md, 'hc': hc if hc is number else -1,
+                                'hu': state_attr(e, 'humidity') if state_attr(e, 'humidity') is number else -1,
+                                'mn': state_attr(e, 'min_humidity') or 30, 'mx': state_attr(e, 'max_humidity') or 60,
+                                'ml': ml, 'mp': mp.l} -%}
+                {%- elif st in stany -%}{%- set s = stany[st] -%}
+                {%- elif d == 'cover' -%}{%- set s = {'open': 'otwarta', 'closed': 'zamknięta', 'opening': 'otwiera się', 'closing': 'zamyka się'}.get(st, st) -%}
+                {%- elif typ == 't' -%}
+                  {%- set s = 'WŁ' if on else 'WYŁ' -%}
+                  {#- Światło ściemniane: b = jasność w % (0 = zgaszone); przytrzymanie kafelka = okienko jasności -#}
+                  {%- if d == 'light' and (state_attr(e, 'supported_color_modes') or []) | reject('eq', 'onoff') | list | count > 0 -%}
+                    {%- set br = state_attr(e, 'brightness') -%}
+                    {%- set ex = {'b': ((br / 2.55) | round(0) | int) if (on and br is number) else 0} -%}
+                    {%- if ex.b > 0 -%}{%- set s = s ~ ' ' ~ ex.b ~ '%' -%}{%- endif -%}
+                  {%- endif -%}
+                {%- elif typ == 'r' -%}{%- set s = 'uruchom' -%}
+                {%- elif d == 'sensor' -%}{%- set s = (st | float | round(1) | string if st | is_number else st) ~ ((' ' ~ state_attr(e, 'unit_of_measurement')) if state_attr(e, 'unit_of_measurement') else '') -%}
+                {%- elif d == 'binary_sensor' -%}
+                  {%- set dc = state_attr(e, 'device_class') -%}
+                  {%- set s = ('otwarte' if on else 'zamknięte') if dc in ['door', 'window', 'opening', 'garage_door'] else (('ruch' if on else 'brak ruchu') if dc in ['motion', 'occupancy', 'presence'] else ('tak' if on else 'nie')) -%}
+                {%- else -%}{%- set s = st -%}{%- endif -%}
+                {#- Ikona: najpierw ta z rejestru encji (jedno źródło dla HA, dashboardów i Sticky; „mdi:x” / „ikony:x” → „x”),
+                    jeśli Sticky ją zna; inaczej zgadywanie po domenie i nazwie. Lista = glify i obrazki w firmware. -#}
+                {%- set znane_ik = ['ceiling-light', 'spotlight-beam', 'outdoor-lamp', 'wall-sconce-flat', 'wall-sconce', 'light-recessed',
+                                    'lightbulb', 'lightbulb-group', 'lava-lamp', 'desk-lamp', 'led-strip-variant', 'roller-shade', 'blinds',
+                                    'robot-vacuum', 'odkurzacz-pionowy', 'radiator', 'air-humidifier', 'fan', 'thermometer', 'water-percent',
+                                    'camera', 'window-closed-variant', 'washing-machine', 'play-circle', 'gesture-tap-button'] -%}
+                {%- set ri = (state_attr(e, 'icon') or '').split(':') | last -%}
+                {%- set szuk = (e ~ ' ' ~ nazwa) | lower -%}
+                {%- if ri in znane_ik -%}{%- set ic = ri -%}
+                {%- elif d == 'cover' -%}{%- set ic = 'blinds' -%}
+                {%- elif d == 'vacuum' or 'roborock' in szuk -%}{%- set ic = 'robot-vacuum' -%}
+                {%- elif d == 'humidifier' -%}{%- set ic = 'air-humidifier' -%}
+                {%- elif d == 'climate' -%}{%- set ic = 'radiator' -%}
+                {%- elif d in ['scene', 'script'] -%}{%- set ic = 'play-circle' -%}
+                {%- elif d in ['input_button', 'button'] -%}{%- set ic = 'gesture-tap-button' -%}
+                {%- elif d == 'fan' or 'wentyl' in szuk -%}{%- set ic = 'fan' -%}
+                {%- elif d == 'sensor' -%}{%- set ic = 'thermometer' -%}
+                {%- elif 'led' in szuk or 'karnisz' in szuk or 'pasek' in szuk -%}{%- set ic = 'led-strip-variant' -%}
+                {%- elif 'kinkiet' in szuk -%}{%- set ic = 'wall-sconce' -%}
+                {%- elif 'dolne' in szuk or 'przejście' in szuk -%}{%- set ic = 'light-recessed' -%}
+                {%- elif 'lamp' in szuk or 'eyecare' in szuk -%}{%- set ic = 'desk-lamp' -%}
+                {%- else -%}{%- set ic = 'lightbulb' -%}{%- endif -%}
+                {%- set ns.k = ns.k + [dict({'e': e, 'f': f, 'i': area_id(e) or 'brak', 'a': pok or 'Bez pomieszczenia', 'n': nazwa, 's': s, 't': typ, 'o': 1 if on else 0, 'ic': ic}, **ex)] -%}
+              {%- endfor -%}
+              {#- Pomieszczenia: liczba urządzeń, włączone, problemy (jak na dashboardzie), temperatura i wilgotność -#}
+              {%- set probl = state_attr('sensor.dashboard_problemy', 'strefy') or {} -%}
+              {#- Ikony pomieszczeń i pięter – te same co w rejestrze obszarów/pięter HA (3.12.2026); „ikony:” bez prefiksu -#}
+              {%- set ikony_pom = {'salon': 'sofa', 'kuchnia': 'bowl-mix', 'hol': 'home-floor-0', 'maly_pokoj': 'desk', 'wc': 'human-male-female', 'spizarnia': 'food-variant', 'garaz': 'garage-variant', 'wiatrolap': 'shoe-sneaker', 'biuro': 'desktop-tower', 'korytarz': 'home-floor-1', 'pokoj_dziecka': 'headphones', 'sypialnia': 'bed', 'lazienka': 'bathtub', 'schody': 'stairs', 'strych': 'strych', 'parter': 'home-floor-0', 'i_pietro': 'home-floor-1', 'posesja': 'posesja', 'wiata_garazowa': 'wiata-garazowa', 'domek_narzedziowy': 'domek-narzedziowy', 'taras': 'taras', 'domek': 'domek', 'ogrodzenie': 'posesja'} -%}
+              {%- set np = namespace(p=[]) -%}
+              {%- for aid in ns.k | map(attribute='i') | unique -%}
+                {%- set w = ns.k | selectattr('i', 'eq', aid) | list -%}
+                {%- set czuj = area_entities(aid) | select('match', 'sensor\.(p[0-9]+|00)_') | reject('search', 'glowica|device_temperature') | list -%}
+                {#- Bez „| first” na pustej liście (to zapychało log ostrzeżeniami) -#}
+                {%- set tl = czuj | select('is_state_attr', 'device_class', 'temperature') | select('has_value') | list -%}
+                {%- set wl = czuj | select('is_state_attr', 'device_class', 'humidity') | select('has_value') | list -%}
+                {%- set tmp = tl[0] if tl else none -%}
+                {%- set wil = wl[0] if wl else none -%}
+                {%- set np.p = np.p + [{
+                  'f': w[0].f, 'i': aid, 'n': w[0].a, 'c': w | count, 'ic': ikony_pom.get(aid, 'home'),
+                  'w': w | selectattr('t', 'in', ['t', 'v', 'n']) | selectattr('o', 'eq', 1) | rejectattr('e', 'in', zbiorcze) | list | count,
+                  'pr': (probl.get(aid) or []) | count,
+                  'tp': ((states(tmp) | float | round(1) | string | replace('.', ',')) ~ '°') if tmp else '',
+                  'wi': ((states(wil) | float | round(0) | int | string) ~ '%') if wil else ''
+                }] -%}
+              {%- endfor -%}
+              {%- for f in kolejnosc + (ns.k | map(attribute='f') | unique | reject('in', kolejnosc) | list) -%}
+                {%- set w = ns.k | selectattr('f', 'eq', f) | list -%}
+                {%- if w -%}
+                  {%- set ns.z = ns.z + [{'f': f, 'n': (floor_name(f) if f in floors() else area_name(f)) or 'Inne', 'ic': ikony_pom.get(f, 'home'), 'c': w | count, 'r': np.p | selectattr('f', 'eq', f) | list | count, 'w': w | selectattr('t', 'in', ['t', 'v', 'n']) | selectattr('o', 'eq', 1) | rejectattr('e', 'in', zbiorcze) | list | count}] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {#- Akcje: encje z etykietą „Sticky akcje”, w ustalonej kolejności, z krótką nazwą i ikoną -#}
+              {%- set akcje = {
+                'input_button.zgas_swiatlo_w_domu': ['Zgaś światła', 'lightbulb-group-off'],
+                'input_boolean.monitoruj_dom': ['Alarm', 'shield-home'],
+                'input_button.sprawdz_okna': ['Sprawdź okna', 'window-closed-variant'],
+                'input_button.sprawdz_pralke': ['Sprawdź pranie', 'washing-machine'],
+                'input_button.roborock_sprzatanie': ['Roborock sprzątanie', 'robot-vacuum'],
+                'input_button.roborock_powrot_do_bazy': ['Roborock do bazy', 'robot-vacuum-variant'],
+                'input_button.zdjecie_z_kamery_na_parterze': ['Zdjęcie parter', 'camera'],
+                'input_button.zdjecie_z_kamery_drzwi_wejsciowe': ['Zdjęcie drzwi', 'camera'],
+                'input_button.zdjecie_z_kamery_w_garazu': ['Zdjęcie garaż', 'camera'],
+                'input_button.zdjecie_z_kamery_na_strychu': ['Zdjęcie strych', 'camera']
+              } -%}
+              {#- Jedno dotknięcie (nic nie zmieniają w domu); reszta, także nowe akcje, wymaga dwóch dotknięć („p”: 1) -#}
+              {%- set jedno = ['input_button.sprawdz_okna', 'input_button.sprawdz_pralke',
+                               'input_button.zdjecie_z_kamery_na_parterze', 'input_button.zdjecie_z_kamery_drzwi_wejsciowe',
+                               'input_button.zdjecie_z_kamery_w_garazu', 'input_button.zdjecie_z_kamery_na_strychu'] -%}
+              {#- „a”: 1 = na ekranie Akcje (etykieta „Sticky akcje”), „u”: 1 = na pulpicie (etykieta „Sticky pulpit”) -#}
+              {%- set ul_lista = label_entities('sticky_pulpit') -%}
+              {%- set ak_lista = (label_entities('sticky_akcje') + ul_lista) | unique | list -%}
+              {%- set na = namespace(a=[]) -%}
+              {%- for e in (akcje.keys() | select('in', ak_lista) | list) + (ak_lista | reject('in', akcje.keys() | list) | sort | list) -%}
+                {%- set d = e.split('.')[0] -%}
+                {%- set przycisk = d in ['input_button', 'button'] -%}
+                {%- set st = states(e) -%}
+                {%- if e == 'input_boolean.monitoruj_dom' -%}
+                  {%- set s = states('input_select.status_monitorowanych_czujek_zamkniecia_drzwi_i_okien') -%}
+                {%- elif przycisk -%}{%- set s = '' -%}
+                {%- elif st in ['unavailable', 'unknown'] -%}{%- set s = 'niedostępne' -%}
+                {%- else -%}{%- set s = 'wł.' if st == 'on' else 'wył.' -%}{%- endif -%}
+                {%- set opis = akcje.get(e, [state_attr(e, 'friendly_name') or e, 'gesture-tap-button']) -%}
+                {%- set na.a = na.a + [{'e': e, 'n': opis[0], 'ic': opis[1], 's': s, 't': 'b' if przycisk else 't', 'o': 1 if st == 'on' else 0,
+                                        'a': 1 if e in label_entities('sticky_akcje') else 0, 'u': 1 if e in ul_lista else 0,
+                                        'p': 0 if e in jedno else 1}] -%}
+              {%- endfor -%}
+              {{ '#' ~ ({'z': ns.z, 'p': np.p | sort(attribute='n'), 'k': ns.k | sort(attribute='a,n'), 'ak': na.a} | to_json) }}
+
+    # Odczyty – przeliczane raz na minutę (a nie przy każdej zmianie któregoś z ~150 czujników),
+    # żeby Sticky na ekranie Odczytów nie odświeżał e-papieru co kilka sekund.
+    - triggers:
+        - trigger: time_pattern
+          minutes: "/1"
+        - trigger: homeassistant
+          event: start
+        - trigger: event
+          event_type: event_template_reloaded
+      sensor:
+        # Odczyty: kategorie (c) i wiersze list (r). Wiersz: [nazwa, wartość, wyróżnij 0/1, druga linia]
+        # Wyróżnienie = otwarte okno, ruch, alarm czujki, słaba bateria, głowica grzeje.
+        - name: "Sticky odczyty"
+          unique_id: sticky_odczyty
+          icon: mdi:gauge
+          state: "ok"
+          attributes:
+            dane: >-
+              {%- set _minuta = now().minute -%}
+              {%- set pref = '^(sensor|binary_sensor)\.(p[0-9]+|00)_' -%}
+              {#- Nazwa: bez prefiksu piętra, bez „Czujnik …” w środku i bez dopisku klasy na końcu -#}
+              {%- macro nazwa(s, czujnik) -%}
+                {%- set n = s.name | regex_replace('^(P[0-9]+|00) / ', '') | replace(' / Czujnik otwarcia', '') -%}
+                {%- if not czujnik -%}{%- set n = n | regex_replace(' / Czujnik [^/]+?(?= / |$)', '') -%}{%- endif -%}
+                {%- set n2 = n | regex_replace(' (Temperatura|Temperature|Wilgotność|Humidity|Occupancy|Presence|Obecność|Zajętość|Contact|Kontakt|Drzwi|Okno|Wilgoć|Bateria|Battery|Dym|Smoke|Gaz|Gas|Tlenek węgla|Carbon monoxide|Zalanie|Water leak)$', '') -%}
+                {{- n2 if ' / ' in n2 or n2 == n else n -}}
+              {%- endmacro -%}
+              {%- macro liczba(v, m) -%}{{- (v | float | round(m) | string | replace('.', ',')) if m > 0 else (v | float | round(0) | int | string) -}}{%- endmacro -%}
+              {%- set bez = label_entities('bez_kontroli') -%}
+              {%- set r = namespace(t=[], h=[], o=[], m=[], b=[], bt=[], g=[]) -%}
+              {%- set w = 'weather.forecast_dom' -%}
+              {%- if state_attr(w, 'temperature') is number -%}
+                {%- set r.t = [['Na zewnątrz (prognoza)', liczba(state_attr(w, 'temperature'), 1) ~ '°', 0, '']] -%}
+              {%- endif -%}
+              {%- for s in states.sensor | selectattr('entity_id', 'match', pref) | selectattr('attributes.device_class', 'defined') | selectattr('attributes.device_class', 'eq', 'temperature') | rejectattr('entity_id', 'search', 'glowica|device_temperature|dew_point') | sort(attribute='name') -%}
+                {%- set r.t = r.t + [[nazwa(s, false), (liczba(s.state, 1) ~ '°') if s.state | is_number else '–', 0, '']] -%}
+              {%- endfor -%}
+              {%- for s in states.sensor | selectattr('entity_id', 'match', pref) | selectattr('attributes.device_class', 'defined') | selectattr('attributes.device_class', 'eq', 'humidity') | sort(attribute='name') -%}
+                {%- set r.h = r.h + [[nazwa(s, false), (liczba(s.state, 0) ~ '%') if s.state | is_number else '–', 0, '']] -%}
+              {%- endfor -%}
+              {%- for s in states.binary_sensor | selectattr('entity_id', 'search', 'czujnik_otwarcia') | rejectattr('entity_id', 'search', 'tamper|battery_low') | sort(attribute='name') | sort(attribute='state', reverse=true) -%}
+                {%- set r.o = r.o + [[nazwa(s, true), {'on': 'otwarte', 'off': 'zamknięte'}.get(s.state, 'niedostępny'), 1 if s.state == 'on' else 0, '']] -%}
+              {%- endfor -%}
+              {%- for s in states.binary_sensor | selectattr('entity_id', 'match', pref) | selectattr('attributes.device_class', 'defined') | selectattr('attributes.device_class', 'in', ['motion', 'occupancy', 'presence']) | sort(attribute='name') -%}
+                {%- set min = ((now() - s.last_changed).total_seconds() / 60) | int -%}
+                {%- set kiedy = 'ruch' if s.state == 'on' else ('niedostępny' if s.state not in ['on', 'off'] else ((min ~ ' min temu') if min < 60 else (((min // 60) ~ ' godz. temu') if min < 1440 else ((min // 1440) ~ ' dni temu')))) -%}
+                {%- set r.m = r.m + [[nazwa(s, false), kiedy, 1 if s.state == 'on' else 0, '']] -%}
+              {%- endfor -%}
+              {%- for s in states.binary_sensor | selectattr('entity_id', 'match', pref) | selectattr('attributes.device_class', 'defined') | selectattr('attributes.device_class', 'in', ['smoke', 'gas', 'carbon_monoxide', 'moisture']) | rejectattr('entity_id', 'search', 'deszcz') | sort(attribute='name') -%}
+                {%- set r.b = r.b + [[nazwa(s, true), {'on': 'ALARM', 'off': 'OK'}.get(s.state, 'niedostępny'), 0 if s.state == 'off' else 1, '']] -%}
+              {%- endfor -%}
+              {%- for s in states.sensor | selectattr('entity_id', 'match', pref) | selectattr('entity_id', 'search', '_battery$') | rejectattr('entity_id', 'in', bez) | selectattr('state', 'is_number') -%}
+                {%- set r.bt = r.bt + [[nazwa(s, true), s.state | int]] -%}
+              {%- endfor -%}
+              {%- set bt = r.bt | sort(attribute='1') -%}
+              {%- set bt_slabe = bt | selectattr('1', 'lt', 30) | list | count -%}
+              {%- set bt_w = namespace(l=[]) -%}
+              {%- for b in bt[:40] -%}{%- set bt_w.l = bt_w.l + [[b[0], b[1] ~ '%', 1 if b[1] < 30 else 0, '']] -%}{%- endfor -%}
+              {%- for s in states.climate | sort(attribute='entity_id') -%}
+                {%- set e = s.entity_id -%}
+                {#- valve_alarm NIE jest problemem (ustalenie 19.11: piec grzeje niezależnie od głowic, przy zimnym
+                    grzejniku alarm zapala się/gaśnie codziennie) – tak samo jak w kontroli czujników -#}
+                {%- set problem = false -%}
+                {%- set grzeje = state_attr(e, 'hvac_action') == 'heating' -%}
+                {%- set opis = nazwa(s, true) | replace(' / Głowica termostatyczna', '') | replace('Głowica termostatyczna', '') -%}
+                {%- set wart = (liczba(state_attr(e, 'current_temperature'), 1) ~ '° → ' ~ liczba(state_attr(e, 'temperature'), 1) ~ '°') if state_attr(e, 'current_temperature') is number else '–' -%}
+                {%- set r.g = r.g + [[opis, wart, 1 if (grzeje or problem) else 0, ('problem z głowicą' if problem else '') ~ (', ' if problem and grzeje else '') ~ ('grzeje' if grzeje else '')]] -%}
+              {%- endfor -%}
+              {%- set otw = r.o | selectattr('2', 'eq', 1) | list | count -%}
+              {%- set ruch = r.m | selectattr('2', 'eq', 1) | list | count -%}
+              {%- set alarm = r.b | selectattr('2', 'eq', 1) | list | count -%}
+              {%- set grz = r.g | selectattr('3', 'search', 'grzeje') | list | count -%}
+              {%- set prob = r.g | selectattr('3', 'search', 'problem') | list | count -%}
+              {%- set hw = r.h | map(attribute='1') | map('replace', '%', '') | select('is_number') | map('int') | list -%}
+              {{ '#' ~ ({
+                'c': [
+                  ['t', 'Temperatury', 'thermometer', ('zewn. ' ~ liczba(state_attr(w, 'temperature'), 0) ~ '°') if state_attr(w, 'temperature') is number else '', 0],
+                  ['h', 'Wilgotność', 'water-percent', ((hw | min) ~ '–' ~ (hw | max) ~ '%') if hw else '', 0],
+                  ['o', 'Otwarcia', 'window-open-variant', ('otwarte: ' ~ otw) if otw else 'zamknięte', 1 if otw else 0],
+                  ['m', 'Ruch', 'motion-sensor', ('ruch: ' ~ ruch) if ruch else 'spokój', 0],
+                  ['b', 'Bezpieczeństwo', 'smoke-detector-variant', ('UWAGA: ' ~ alarm) if alarm else 'OK', 1 if alarm else 0],
+                  ['bt', 'Baterie', 'battery-alert-variant-outline', ('słabe: ' ~ bt_slabe) if bt_slabe else 'OK', 1 if bt_slabe else 0],
+                  ['g', 'Ogrzewanie', 'radiator', ('grzeje: ' ~ grz) ~ ((', problemy: ' ~ prob) if prob else ''), 1 if prob else 0]
+                ],
+                'r': {'t': r.t, 'h': r.h, 'o': r.o, 'm': r.m, 'b': r.b, 'bt': bt_w.l, 'g': r.g}
+              } | to_json) }}
+
+    # Listy (Sticky ekrany 8 i 9): listy todo z etykietą „Sticky listy”. Pozycji nie ma w stanie
+    # encji todo, więc czyta je akcja todo.get_items. Odświeżanie: zmiana liczby pozycji (zakupy,
+    # zadania), zdarzenie od Sticky po odhaczeniu / czyszczeniu (esphome.sticky_listy) i co minutę
+    # (inne listy, zmiana nazwy, usunięcie odhaczonej pozycji – to nie zmienia stanu encji todo).
+    - triggers:
+        - trigger: state
+          entity_id:
+            - todo.lista_zakupow
+            - todo.zadania
+            - todo.przypomnienia
+        - trigger: event
+          event_type: esphome.sticky_listy
+        # :30 – nie w tej samej chwili co „Sticky / Przypomnienia – o czasie” (:00), bo zbieżne wyzwolenia
+        # dawały render bez zmiennych akcji („listy_e is undefined”)
+        - trigger: time_pattern
+          minutes: "/1"
+          seconds: 30
+        - trigger: homeassistant
+          event: start
+        - trigger: event
+          event_type: event_template_reloaded
+      actions:
+        # Chwila na zapisanie zmiany wysłanej przez Sticky razem ze zdarzeniem
+        - delay: 1
+        - variables:
+            listy_e: "{{ label_entities('sticky_listy') | select('match', 'todo\\.') | list }}"
+        - action: todo.get_items
+          continue_on_error: true
+          target:
+            entity_id: "{{ listy_e }}"
+          data:
+            status:
+              - needs_action
+              - completed
+          response_variable: listy
+      sensor:
+        # Nowe listy zakłada głosem automatyzacja „Sticky / Listy – utwórz listę głosem” + Node-RED
+        # (zakładka „Sticky – listy”), który usuwa też listę na żądanie Sticky (esphome.sticky_lista_usun).
+        # dane: {l: [{e: encja, n: nazwa, ic: ikona, o: ile do zrobienia, u: 1 = można usunąć,
+        #             i: [[uid, nazwa pozycji, 1 = odhaczone, termin albo ilość – tylko gdy jest], …]}, …]}
+        # Ilość = liczba na początku opisu pozycji („3 szt. – gdzie…”); termin ma pierwszeństwo.
+        # Kolejność list: Zakupy, Zadania, potem reszta alfabetycznie. Pozycje: najpierw do zrobienia
+        # (najwyżej 40), potem odhaczone (najwyżej 15).
+        - name: "Sticky listy"
+          unique_id: sticky_listy
+          icon: mdi:format-list-checks
+          state: "{{ listy_e | map('states') | map('int', 0) | sum }}"
+          attributes:
+            dane: >-
+              {%- set odp = listy if listy is defined and listy is mapping else {} -%}
+              {%- set krotkie = {'todo.lista_zakupow': 'Zakupy'} -%}
+              {#- Ikony, które Sticky ma w czcionce; inna ikona listy = ikona domyślna -#}
+              {%- set znane = ['cart', 'clipboard-check-outline', 'format-list-checks', 'home', 'calendar',
+                               'washing-machine', 'tree', 'car', 'hammer-wrench', 'food-variant', 'teddy-bear',
+                               'desk', 'bed', 'gesture-tap-button', 'bell-ring-outline'] -%}
+              {#- u: 1 = listę można usunąć ze Sticky (tylko Lokalna lista zadań – Zakupy są chronione) -#}
+              {%- set lokalne = integration_entities('local_todo') -%}
+              {%- set ns = namespace(l=[], reszta=[]) -%}
+              {%- for e in listy_e -%}
+                {%- set poz = (odp.get(e) or {}).get('items') or [] -%}
+                {%- set otw = poz | selectattr('status', 'eq', 'needs_action') | list -%}
+                {%- set zr = poz | selectattr('status', 'eq', 'completed') | list -%}
+                {%- set w = namespace(l=[]) -%}
+                {#- Pozycje z terminem (np. Przypomnienia): najpierw według terminu, 4. pole = „dziś 18:30”, „pt 5.12 9:15” -#}
+                {%- set z_t = otw | selectattr('due', 'defined') | selectattr('due') | sort(attribute='due') | list -%}
+                {%- set otw = z_t + (otw | rejectattr('uid', 'in', z_t | map(attribute='uid') | list) | list) -%}
+                {%- for p in otw[:40] -%}
+                  {%- set d = as_datetime((p.due | default('', true)) | string, none) -%}
+                  {%- if d is not none -%}
+                    {%- set d = d | as_local -%}
+                    {%- set dz = (d.date() - now().date()).days -%}
+                    {%- set dzien = 'dziś' if dz == 0 else ('jutro' if dz == 1 else ('wczoraj' if dz == -1
+                          else ['pn', 'wt', 'śr', 'czw', 'pt', 'sob', 'nd'][d.weekday()] ~ ' ' ~ d.day ~ '.' ~ d.month)) -%}
+                    {%- set term = dzien ~ ('' if (p.due | string | length) == 10 else ' ' ~ d.hour ~ ':' ~ d.strftime('%M')) -%}
+                    {%- set w.l = w.l + [[p.uid, p.summary, 0, term]] -%}
+                  {%- else -%}
+                    {#- Ilość: opis pozycji zaczynający się od liczby („3 szt. – …”, „2 kg”, „1,5 l – …”, „5”) → 4. pole
+                        „3 szt.” (od 6.12.2026). Po ilości musi być koniec opisu albo – , ; ( – „2 litry” to nie ilość.
+                        Bez \b w wyrażeniu: Jinja zamienia '\b' w napisie na znak backspace. -#}
+                    {%- set ile = (p.description | default('', true) | string)
+                          | regex_findall('^\s*(\d+(?:[,.]\d+)?)(?:\s*(szt|kg|g|l|ml|op|opak|m)\.?)?(?=\s*(?:$|[–\-;(]|,(?!\d)))') -%}
+                    {%- if ile -%}
+                      {%- set jedn = ile[0][1] or 'szt' -%}
+                      {%- set w.l = w.l + [[p.uid, p.summary, 0, ile[0][0] ~ ' ' ~ jedn ~ ('.' if jedn in ['szt', 'op', 'opak'] else '')]] -%}
+                    {%- else -%}
+                      {%- set w.l = w.l + [[p.uid, p.summary, 0]] -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {%- for p in zr[:15] -%}{%- set w.l = w.l + [[p.uid, p.summary, 1]] -%}{%- endfor -%}
+                {%- set ic = (state_attr(e, 'icon') or '') | replace('mdi:', '') -%}
+                {%- set d = {'e': e, 'n': krotkie.get(e, state_attr(e, 'friendly_name') or e),
+                             'ic': ic if ic in znane else 'format-list-checks', 'o': otw | count,
+                             'u': 1 if e in lokalne else 0, 'i': w.l} -%}
+                {%- if e == 'todo.lista_zakupow' -%}{%- set ns.l = [d] + ns.l -%}
+                {%- elif e == 'todo.zadania' -%}{%- set ns.l = ns.l + [d] -%}
+                {%- else -%}{%- set ns.reszta = ns.reszta + [d] -%}{%- endif -%}
+              {%- endfor -%}
+              {{ '#' ~ ({'l': ns.l + (ns.reszta | sort(attribute='n'))} | to_json) }}
+
+    # Kalendarz (Sticky, Dodatki → Kalendarz): wydarzenia na 6 tygodni naprzód, co 15 minut.
+    # dane: {d: dziś „RRRR-MM-DD”, w: [[data, godzina albo "" (cały dzień), opis], …]} – najwyżej 60
+    - triggers:
+        - trigger: time_pattern
+          minutes: "/15"
+        - trigger: homeassistant
+          event: start
+        - trigger: event
+          event_type: event_template_reloaded
+      actions:
+        - action: calendar.get_events
+          continue_on_error: true
+          target:
+            entity_id:
+              - calendar.familijne
+              - calendar.moj_kalendarz
+              - calendar.daty
+              - calendar.swieta_w_polsce
+              - calendar.wywoz_odpadow
+          data:
+            start_date_time: "{{ today_at() }}"
+            duration:
+              days: 42
+          response_variable: kal
+      sensor:
+        - name: "Sticky kalendarz"
+          unique_id: sticky_kalendarz
+          icon: mdi:calendar-month
+          state: "ok"
+          attributes:
+            dane: >-
+              {%- set odp = kal if kal is defined and kal is mapping else {} -%}
+              {%- set smieci = 'calendar.wywoz_odpadow' -%}
+              {%- set ns = namespace(w=[]) -%}
+              {%- for e, v in odp.items() -%}
+                {%- for ev in (v.events or []) -%}
+                  {%- set caly = 'T' not in (ev.start | string) -%}
+                  {%- set st = none if caly else (ev.start | as_datetime | as_local) -%}
+                  {%- set d = (ev.start | string)[:10] if caly else st.strftime('%Y-%m-%d') -%}
+                  {%- set opis = (ev.summary | default('') | string | trim) -%}
+                  {%- if e == smieci -%}{%- set opis = 'Śmieci: ' ~ (opis | regex_replace('^(Odpady|Odbiór) ', '') | lower) -%}{%- endif -%}
+                  {%- set ns.w = ns.w + [[d, '' if caly else st.strftime('%H:%M'), opis]] -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ '#' ~ ({'d': now().strftime('%Y-%m-%d'), 'w': (ns.w | sort(attribute='1') | sort(attribute='0'))[:60]} | to_json) }}
+
+    # Pogoda (Sticky, Dodatki → Pogoda): teraz, co 2 godziny przez dobę i 6 dni, co 30 minut.
+    # dane: {t: temperatura, ic: ikona, o: opis, h: wilgotność, w: wiatr km/h, p: ciśnienie,
+    #        g: [[godzina, ikona, temp], …] (12), d: [[dzień, ikona, max, min, opad mm], …] (6)}
+    - triggers:
+        - trigger: time_pattern
+          minutes: "/30"
+        - trigger: homeassistant
+          event: start
+        - trigger: event
+          event_type: event_template_reloaded
+      actions:
+        - action: weather.get_forecasts
+          continue_on_error: true
+          target:
+            entity_id: weather.forecast_dom
+          data:
+            type: daily
+          response_variable: dzienna
+        - action: weather.get_forecasts
+          continue_on_error: true
+          target:
+            entity_id: weather.forecast_dom
+          data:
+            type: hourly
+          response_variable: godzinowa
+      sensor:
+        - name: "Sticky pogoda"
+          unique_id: sticky_pogoda
+          icon: mdi:weather-partly-cloudy
+          state: "ok"
+          attributes:
+            dane: >-
+              {%- set w = 'weather.forecast_dom' -%}
+              {%- set ikony = {'clear-night': 'weather-night', 'cloudy': 'weather-cloudy', 'fog': 'weather-fog', 'hail': 'weather-hail', 'lightning': 'weather-lightning', 'lightning-rainy': 'weather-lightning', 'partlycloudy': 'weather-partly-cloudy', 'pouring': 'weather-pouring', 'rainy': 'weather-rainy', 'snowy': 'weather-snowy', 'snowy-rainy': 'weather-snowy-rainy', 'sunny': 'weather-sunny', 'windy': 'weather-windy', 'windy-variant': 'weather-windy', 'exceptional': 'alert'} -%}
+              {%- set opisy = {'clear-night': 'pogodnie', 'cloudy': 'pochmurno', 'fog': 'mgła', 'hail': 'grad', 'lightning': 'burza', 'lightning-rainy': 'burza z deszczem', 'partlycloudy': 'częściowe zachmurzenie', 'pouring': 'ulewa', 'rainy': 'deszcz', 'snowy': 'śnieg', 'snowy-rainy': 'śnieg z deszczem', 'sunny': 'słonecznie', 'windy': 'wietrznie', 'windy-variant': 'wietrznie', 'exceptional': 'uwaga'} -%}
+              {%- set dni = ['pon', 'wt', 'śr', 'czw', 'pt', 'sob', 'nd'] -%}
+              {%- set dz = (((dzienna if dzienna is defined and dzienna is mapping else {}).get(w)) or {}).get('forecast') or [] -%}
+              {%- set gd = (((godzinowa if godzinowa is defined and godzinowa is mapping else {}).get(w)) or {}).get('forecast') or [] -%}
+              {%- set ng = namespace(g=[], d=[]) -%}
+              {%- for f in gd[1:25:2] -%}
+                {%- set ng.g = ng.g + [[(f.datetime | as_datetime | as_local).strftime('%H'), ikony.get(f.condition, 'weather-cloudy'), f.temperature | round(0) | int]] -%}
+              {%- endfor -%}
+              {%- for f in dz[:6] -%}
+                {%- set dt = f.datetime | as_datetime | as_local -%}
+                {%- set ng.d = ng.d + [[('dziś' if dt.date() == now().date() else dni[dt.weekday()] ~ ' ' ~ dt.day ~ '.' ~ dt.month),
+                                         ikony.get(f.condition, 'weather-cloudy'), f.temperature | round(0) | int,
+                                         (f.templow | round(0) | int) if f.templow is number else '', f.precipitation | default(0) | float]] -%}
+              {%- endfor -%}
+              {%- set st = states(w) -%}
+              {{ '#' ~ ({
+                't': (state_attr(w, 'temperature') | float(0) | round(1) | string | replace('.', ',')) if has_value(w) else '–',
+                'ic': ikony.get(st, 'weather-cloudy'), 'o': opisy.get(st, st),
+                'h': state_attr(w, 'humidity') | int(0), 'w': state_attr(w, 'wind_speed') | float(0) | round(0) | int,
+                'p': state_attr(w, 'pressure') | float(0) | round(0) | int,
+                'g': ng.g, 'd': ng.d
+              } | to_json) }}
+
+    # Dzwonek (Sticky, ekran 19 – zdjęcie po dzwonku). Stan: „miejsce|czas dzwonka|wersja zdjęcia|adres”
+    # (czasy w sekundach od 1970):
+    #   furtka – Eufy: zdjęcie zdarzenia image.doorbell_last_event_image (przychodzi kilka sekund
+    #            po dzwonku; wersja = czas zdjęcia, Sticky czeka na zdjęcie nowsze niż dzwonek − 60 s),
+    #   drzwi  – Reolink: bieżący kadr z kamery, HA zmniejsza go do 480×360 (wersja = czas dzwonka).
+    # Adres ma token HA, który zmienia się co 5 min – stąd przeliczanie przy każdej zmianie kamery/zdjęcia.
+    - triggers:
+        - trigger: state
+          entity_id: binary_sensor.doorbell_doorbell
+          to: "on"
+          id: furtka
+        - trigger: state
+          entity_id: binary_sensor.dzwonek_drzwi_gosc
+          to: "on"
+          id: drzwi
+        # Test bez dzwonienia: zdarzenie sticky_dzwonek_test z danymi {miejsce: furtka | drzwi}
+        - trigger: event
+          event_type: sticky_dzwonek_test
+          event_data:
+            miejsce: furtka
+          id: furtka
+        - trigger: event
+          event_type: sticky_dzwonek_test
+          event_data:
+            miejsce: drzwi
+          id: drzwi
+        - trigger: state
+          entity_id:
+            - image.doorbell_last_event_image
+            - camera.dzwonek_drzwi
+          id: token
+        - trigger: homeassistant
+          event: start
+          id: token
+        - trigger: event
+          event_type: event_template_reloaded
+          id: token
+      sensor:
+        - name: "Sticky dzwonek"
+          unique_id: sticky_dzwonek
+          icon: mdi:doorbell
+          state: >-
+            {%- set s = (this.state | default('')).split('|') -%}
+            {%- set nowy = trigger.id in ['furtka', 'drzwi'] -%}
+            {%- set m = trigger.id if nowy else (s[0] if s | count == 4 else '') -%}
+            {%- set ts = (now().timestamp() | int) if nowy else ((s[1] | int(0)) if s | count == 4 else 0) -%}
+            {%- if m == 'furtka' -%}
+              {%- set wer = as_timestamp(states('image.doorbell_last_event_image'), 0) | int -%}
+              {%- set url = state_attr('image.doorbell_last_event_image', 'entity_picture') or '' -%}
+            {%- elif m == 'drzwi' -%}
+              {%- set wer = ts -%}
+              {%- set url = (state_attr('camera.dzwonek_drzwi', 'entity_picture') or '') ~ '&width=480&height=360' -%}
+            {%- else -%}
+              {%- set wer = 0 -%}
+              {%- set url = '' -%}
+            {%- endif -%}
+            {{ m }}|{{ ts }}|{{ wer }}|{{ url }}
+
+    # Kamery (Sticky, Dodatki → Kamery, ekrany 27–28). Atrybut `dane` = "#" + JSON {k: [[nazwa, ikona, adres], …]};
+    # adres = obraz z kamery zmniejszony przez HA do 480×360 (token w adresie zmienia się co 5 min – stąd
+    # przeliczanie przy każdej zmianie kamery). Kolejność = kolejność kafelków (najwyżej 6).
+    - triggers:
+        - trigger: state
+          entity_id:
+            - camera.hol
+            - camera.garaz
+            - camera.dzwonek_drzwi
+            - camera.ogrod
+            - camera.strych
+            - camera.salon
+        - trigger: homeassistant
+          event: start
+        - trigger: event
+          event_type: event_template_reloaded
+      sensor:
+        - name: "Sticky kamery"
+          unique_id: sticky_kamery
+          icon: mdi:cctv
+          state: "{{ now().timestamp() | int }}"
+          attributes:
+            dane: >-
+              {%- set kam = [
+                ['Hol', 'door', 'camera.hol'],
+                ['Garaż', 'garage-variant', 'camera.garaz'],
+                ['Drzwi', 'doorbell-video', 'camera.dzwonek_drzwi'],
+                ['Ogród', 'domek-narzedziowy', 'camera.ogrod'],
+                ['Strych', 'strych', 'camera.strych'],
+                ['Salon', 'webcam', 'camera.salon']
+              ] -%}
+              {%- set ns = namespace(l=[]) -%}
+              {%- for k in kam -%}
+                {%- set p = state_attr(k[2], 'entity_picture') -%}
+                {%- set ns.l = ns.l + [[k[0], k[1], (p ~ '&width=480&height=360') if p else '']] -%}
+              {%- endfor -%}
+              {{ '#' ~ ({'k': ns.l} | to_json) }}
+
+    # Powiadomienie na Sticky (ekran 26 – wyskakuje jak dzwonek). Źródła:
+    #   - Historia zdarzeń (sensor.historia_zdarzen, najnowszy wpis): ostrzeżenia i błędy (typ warning / error)
+    #     oraz wpisy o tytułach z listy `pokaz` (na start „Pralka”) – LISTA JEST W DWÓCH MIEJSCACH PONIŻEJ,
+    #   - zdarzenie sticky_powiadomienie {tytul, tekst, typ: info|warning|error} (przypomnienia, test).
+    # Atrybut `dane` = "#" + JSON {ts, typ, t (tytuł), x (tekst), h (godzina)}; `klucz` = ostatni wpis Historii
+    # (data + czas + tytuł) – nowy wpis tylko gdy klucz się zmienił. Pierwsze uruchomienie tylko zapamiętuje klucz.
+    - triggers:
+        - trigger: state
+          entity_id: sensor.historia_zdarzen
+          id: historia
+        - trigger: event
+          event_type: sticky_powiadomienie
+          id: zdarzenie
+      sensor:
+        - name: "Sticky powiadomienie"
+          unique_id: sticky_powiadomienie
+          icon: mdi:message-alert-outline
+          state: >-
+            {%- set pokaz = ['Pralka'] -%}
+            {%- set ev = (state_attr('sensor.historia_zdarzen', 'events') or [{}])[0] -%}
+            {%- set k = (ev.d | default('')) ~ ' ' ~ (ev.s | default('')) ~ ' ' ~ (ev.t | default('')) -%}
+            {%- set st = this.attributes.klucz | default('') -%}
+            {%- set nowy = trigger.id == 'zdarzenie' or (trigger.id == 'historia' and st != '' and k != st
+                 and ((ev.typ | default('')) in ['warning', 'error'] or (ev.t | default('')) in pokaz)) -%}
+            {{ (now().timestamp() | int) if nowy else (this.state | int(0)) }}
+          attributes:
+            klucz: >-
+              {%- set ev = (state_attr('sensor.historia_zdarzen', 'events') or [{}])[0] -%}
+              {{ ((ev.d | default('')) ~ ' ' ~ (ev.s | default('')) ~ ' ' ~ (ev.t | default(''))) if trigger.id == 'historia'
+                 else (this.attributes.klucz | default('')) }}
+            dane: >-
+              {%- set pokaz = ['Pralka'] -%}
+              {%- set ev = (state_attr('sensor.historia_zdarzen', 'events') or [{}])[0] -%}
+              {%- set k = (ev.d | default('')) ~ ' ' ~ (ev.s | default('')) ~ ' ' ~ (ev.t | default('')) -%}
+              {%- set st = this.attributes.klucz | default('') -%}
+              {%- if trigger.id == 'zdarzenie' -%}
+                {{ '#' ~ ({'ts': now().timestamp() | int, 'typ': trigger.event.data.typ | default('info'),
+                   't': trigger.event.data.tytul | default('Powiadomienie'), 'x': trigger.event.data.tekst | default(''),
+                   'h': now().strftime('%H:%M')} | to_json) }}
+              {%- elif trigger.id == 'historia' and st != '' and k != st
+                   and ((ev.typ | default('')) in ['warning', 'error'] or (ev.t | default('')) in pokaz) -%}
+                {{ '#' ~ ({'ts': now().timestamp() | int, 'typ': ev.typ | default('info'), 't': ev.t | default(''),
+                   'x': ev.x | default(''), 'h': ev.h | default(now().strftime('%H:%M'))} | to_json) }}
+              {%- else -%}
+                {{ this.attributes.dane | default('') }}
+              {%- endif -%}
+
+    # System (Sticky, Dodatki → System): zasilanie (UPS przez integrację NUT), internet (router: sensory WAN, np. MiWiFi),
+    # Home Assistant (system_monitor, aktualizacje), kopie (Google Drive Backup), zawieszone czujniki.
+    # Co minutę i od razu przy zmianie stanu UPS.
+    # dane: {s: [[ikona, tytuł, po prawej, [linie (max 3)], wyróżnij 0/1], …]} – Sticky rysuje sekcje po kolei
+    - triggers:
+        - trigger: time_pattern
+          minutes: "/1"
+        - trigger: state
+          entity_id: sensor.ups_dane_stanu
+        - trigger: homeassistant
+          event: start
+        - trigger: event
+          event_type: event_template_reloaded
+      sensor:
+        - name: "Sticky system"
+          unique_id: sticky_system
+          icon: mdi:server
+          state: "ok"
+          attributes:
+            dane: >-
+              {%- set dni = ['pon', 'wt', 'śr', 'czw', 'pt', 'sob', 'nd'] -%}
+              {%- macro kiedy(t) -%}
+                {%- set dt = as_datetime(t) | as_local -%}
+                {%- set r = (now().date() - dt.date()).days -%}
+                {{- ('dziś' if r == 0 else ('wczoraj' if r == 1 else (dni[dt.weekday()] ~ ' ' ~ dt.day ~ '.' ~ dt.month))) ~ ' ' ~ dt.strftime('%H:%M') -}}
+              {%- endmacro -%}
+              {%- macro liczba(e) -%}{{- (states(e) | float(0)) | round(0) | int -}}{%- endmacro -%}
+              {%- set ns = namespace(s=[]) -%}
+              {#- Zasilanie -#}
+              {%- set ds = states('sensor.ups_dane_stanu') -%}
+              {%- set ups_ok = has_value('sensor.ups_dane_stanu') -%}
+              {%- set bat = 'OB' in ds.split(' ') -%}
+              {%- set l = ['UPS: bateria ' ~ liczba('sensor.ups_naladowanie_baterii') ~ '%' ~ (' (ładuje)' if 'CHRG' in ds.split(' ') else '')] if ups_ok else ['Brak danych z UPS (NUT)'] -%}
+              {%- if bat -%}{%- set l = l + ['Przy 25% NUT wyłączy mini PC z HA'] -%}{%- endif -%}
+              {%- if has_value('sensor.ups_alarmy') -%}{%- set l = l + ['Alarm: ' ~ states('sensor.ups_alarmy')] -%}{%- endif -%}
+              {%- set ns.s = ns.s + [['alert' if bat or not ups_ok else 'power-plug', 'Zasilanie (UPS)',
+                                       ('NA BATERII' if bat else 'z sieci') if ups_ok else 'brak danych', l, 1 if bat or not ups_ok else 0]] -%}
+              {#- Internet -#}
+              {%- set r = 'binary_sensor.router_' -%}
+              {%- set s = 'sensor.router_' -%}
+              {%- set wan = is_state(r ~ 'wan_state', 'on') and is_state(r ~ 'wan_link', 'on') -%}
+              {%- set ns.s = ns.s + [['router-wireless', 'Internet', 'działa' if wan else 'BRAK',
+                  ['Pobieranie: ' ~ (states(s ~ 'wan_download_speed') | float(0) | round(2) | string | replace('.', ',')) ~ ' Mbit/s',
+                   'Wysyłanie: ' ~ (states(s ~ 'wan_upload_speed') | float(0) | round(2) | string | replace('.', ',')) ~ ' Mbit/s',
+                   'Urządzeń w sieci Xiaomi: ' ~ liczba(s ~ 'devices')], 0 if wan else 1]] -%}
+              {#- Home Assistant -#}
+              {%- set akt = states.update | selectattr('state', 'eq', 'on') | list -%}
+              {%- set m = 'sensor.system_monitor_' -%}
+              {%- set dysk = states(m ~ 'disk_use_percent') | float(0) -%}
+              {%- set nh = namespace(l=['Procesor ' ~ liczba(m ~ 'processor_use') ~ '%, pamięć ' ~ liczba(m ~ 'memory_use_percent') ~ '%, dysk ' ~ (dysk | round(0) | int) ~ '%']) -%}
+              {%- for u in akt[:2] -%}{%- set nh.l = nh.l + [(u.attributes.title or u.name).split(' - ')[0]] -%}{%- endfor -%}
+              {%- set ns.s = ns.s + [['home-assistant', 'Home Assistant', ('aktualizacje: ' ~ akt | count) if akt else 'aktualny', nh.l, 1 if dysk >= 85 else 0]] -%}
+              {#- Kopie (Google Drive Backup) -#}
+              {%- set b = 'sensor.backup_state' -%}
+              {%- set ost = state_attr(b, 'last_backup') -%}
+              {%- set stara = is_state('binary_sensor.backups_stale', 'on') or not ost or (now() - as_datetime(ost)).total_seconds() > 36 * 3600 -%}
+              {%- set ns.s = ns.s + [['cloud-upload', 'Kopie (Google Drive)', kiedy(ost) if ost else 'brak',
+                  ['W Drive: ' ~ (state_attr(b, 'backups_in_google_drive') or 0) ~ ' kopie, wolne ' ~ ((state_attr(b, 'free_space_in_google_drive') or '?') | string | replace('.', ','))], 1 if stara else 0]] -%}
+              {#- Zawieszone czujniki (kontrola z Node-RED) -#}
+              {%- set nk = namespace(l=[]) -%}
+              {%- for k in ['temperatura', 'ruch', 'otwarcie', 'bezpieczenstwo', 'glowice', 'pozostale'] -%}
+                {%- for p in (state_attr('sensor.kontrola_czujnikow_' ~ k, 'podejrzane') or []) -%}
+                  {%- set nk.l = nk.l + [(p.nazwa | default('') | regex_replace('^(P0|P1|P01|P2|00) / ', '') | replace(' / Czujnik otwarcia', '') | replace(' / Czujnik temperatury', ''))] -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {%- set sp = state_attr('sensor.kontrola_czujnikow_ruch', 'sprawdzono') -%}
+              {%- set l = nk.l[:3] if nk.l else ['Wszystkie odzywają się normalnie'] -%}
+              {%- if nk.l | count > 3 -%}{%- set l = nk.l[:2] + ['… i jeszcze ' ~ (nk.l | count - 2)] -%}{%- endif -%}
+              {%- set ns.s = ns.s + [['access-point-network-off', 'Zawieszone czujniki',
+                  (nk.l | count | string) ~ (' (' ~ kiedy(sp) ~ ')' if sp else ''), l, 1 if nk.l else 0]] -%}
+              {{ '#' ~ ({'s': ns.s} | to_json) }}
+
+    # Głośniki dla ekranu Radio na Sticky (ekran 30). Atrybut `dane` = "#" + JSON
+    # {g: [[stan, głośność 0–100, tytuł, adres strumienia], …]} w kolejności Biuro, Przedpokój, Salon.
+    # Sticky rozpoznaje grającą stację po adresie (media_content_id = adres wysłany przez play_media).
+    - sensor:
+        - name: "Sticky głośniki"
+          unique_id: sticky_glosniki
+          icon: mdi:speaker-multiple
+          state: >-
+            {{ ['media_player.biuro', 'media_player.przedpokoj', 'media_player.salon']
+               | select('is_state', 'playing') | list | count }}
+          attributes:
+            dane: >-
+              {%- set ns = namespace(l=[]) -%}
+              {%- for e in ['media_player.biuro', 'media_player.przedpokoj', 'media_player.salon'] -%}
+                {%- set v = state_attr(e, 'volume_level') -%}
+                {%- set ns.l = ns.l + [[states(e),
+                    ((v * 100) | round(0) | int) if v is number else -1,
+                    (state_attr(e, 'media_title') or '') | string,
+                    (state_attr(e, 'media_content_id') or '') | string]] -%}
+              {%- endfor -%}
+              {{ '#' ~ ({'g': ns.l} | to_json) }}
+
+    - sensor:
+        - name: "Sticky dom"
+          unique_id: sticky_dom
+          icon: mdi:home-outline
+          state: "ok"
+          attributes:
+            dane: >-
+              {%- set dni = ['pon', 'wt', 'śr', 'czw', 'pt', 'sob', 'nd'] -%}
+              {%- macro kiedy(t, godz) -%}
+                {%- set dt = as_datetime(t) | as_local -%}
+                {%- set r = (dt.date() - now().date()).days -%}
+                {%- set dzien = 'dziś' if r == 0 else ('jutro' if r == 1 else (dni[dt.weekday()] ~ ' ' ~ dt.day ~ '.' ~ dt.month)) -%}
+                {{- dzien ~ ((' ' ~ dt.strftime('%H:%M')) if godz else '') -}}
+              {%- endmacro -%}
+              {%- set pogody = {'clear-night': 'pogodnie', 'cloudy': 'pochmurno', 'fog': 'mgła', 'hail': 'grad', 'lightning': 'burza', 'lightning-rainy': 'burza', 'partlycloudy': 'częściowe zachm.', 'pouring': 'ulewa', 'rainy': 'deszcz', 'snowy': 'śnieg', 'snowy-rainy': 'śnieg z deszczem', 'sunny': 'słonecznie', 'windy': 'wietrznie', 'windy-variant': 'wietrznie', 'exceptional': 'uwaga'} -%}
+              {%- set w = 'weather.forecast_dom' -%}
+              {%- set pogoda = ((state_attr(w, 'temperature') | round(0) | int) ~ '°C, ' ~ pogody.get(states(w), states(w))) if has_value(w) else '–' -%}
+              {%- set c = 'calendar.wywoz_odpadow' -%}
+              {#- „Odpady zmieszane” → „dziś: zmieszane” (krócej na ekranie) -#}
+              {%- set smieci = (kiedy(state_attr(c, 'start_time'), false) ~ ': ' ~ (state_attr(c, 'message') | regex_replace('^(Odpady|Odbiór) ', '') | lower)) if state_attr(c, 'message') else '' -%}
+              {%- set ns = namespace(best=none, txt='') -%}
+              {%- for k in ['calendar.familijne', 'calendar.moj_kalendarz', 'calendar.daty'] -%}
+                {%- if state_attr(k, 'message') and state_attr(k, 'start_time') -%}
+                  {%- set t = as_datetime(state_attr(k, 'start_time')) | as_local -%}
+                  {%- if ns.best is none or t < ns.best -%}
+                    {%- set ns.best = t -%}
+                    {%- set ns.txt = kiedy(state_attr(k, 'start_time'), not state_attr(k, 'all_day')) ~ ' ' ~ state_attr(k, 'message') -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {#- Listy do rozwinięcia na Sticky (te same reguły co liczniki dashboardu: bez budynków „00_”) -#}
+              {%- macro krotko(e) -%}
+                {{- (state_attr(e, 'friendly_name') or e) | regex_replace('^(P[0-9]+|00) / ', '') | replace(' / Czujnik otwarcia', '') | regex_replace(' (Contact|Kontakt|Otwarcie)$', '') -}}
+              {%- endmacro -%}
+              {%- set nl = namespace(ok=[], sw=[], pr=[], h=[]) -%}
+              {%- for s in states.binary_sensor | selectattr('entity_id', 'search', 'czujnik_otwarcia') | rejectattr('entity_id', 'search', 'tamper|battery_low') | selectattr('state', 'eq', 'on') | rejectattr('entity_id', 'search', '[.]00_') -%}
+                {%- set nl.ok = nl.ok + [krotko(s.entity_id)] -%}
+              {%- endfor -%}
+              {%- for e in expand(label_entities('oswietlenie')) | selectattr('state', 'eq', 'on') | rejectattr('entity_id', 'search', '[.]00_') | map(attribute='entity_id') -%}
+                {%- set nl.sw = nl.sw + [krotko(e)] -%}
+              {%- endfor -%}
+              {%- for p in state_attr('sensor.dashboard_problemy', 'dom') or [] -%}
+                {%- set nl.pr = nl.pr + [p | regex_replace('^(P[0-9]+|00) / ', '')] -%}
+              {%- endfor -%}
+              {%- set dzis = now().strftime('%d.%m.%Y') -%}
+              {%- set wczoraj = (now() - timedelta(days=1)).strftime('%d.%m.%Y') -%}
+              {%- for ev in (state_attr('sensor.historia_zdarzen', 'events') or [])[:20] -%}
+                {%- set dz = 'dziś' if ev.d == dzis else ('wczoraj' if ev.d == wczoraj else ev.d[:5]) -%}
+                {%- set nl.h = nl.h + [{'d': dz, 'g': ev.h, 'y': ev.typ, 't': ev.t, 'x': ev.x}] -%}
+              {%- endfor -%}
+              {{ '#' ~ ({
+                'lok': nl.ok,
+                'lsw': nl.sw,
+                'lpr': nl.pr,
+                'pr': nl.pr | count,
+                'h': nl.h,
+                'smk': kiedy(state_attr(c, 'start_time'), false) if state_attr(c, 'message') else '',
+                'p': pogoda,
+                'pi': {'clear-night': 'weather-night', 'cloudy': 'weather-cloudy', 'fog': 'weather-fog', 'hail': 'weather-hail', 'lightning': 'weather-lightning', 'lightning-rainy': 'weather-lightning', 'partlycloudy': 'weather-partly-cloudy', 'pouring': 'weather-pouring', 'rainy': 'weather-rainy', 'snowy': 'weather-snowy', 'snowy-rainy': 'weather-snowy-rainy', 'sunny': 'weather-sunny', 'windy': 'weather-windy', 'windy-variant': 'weather-windy'}.get(states(w), 'weather-cloudy'),
+                'al': 1 if is_state('input_boolean.monitoruj_dom', 'on') else 0,
+                'a': states('input_select.status_monitorowanych_czujek_zamkniecia_drzwi_i_okien'),
+                'ok': states('sensor.dom_okna_otwarte') | int(0),
+                'sw': states('sensor.dom_swiatla_wlaczone') | int(0),
+                'sm': smieci,
+                'ka': ns.txt
+              } | to_json) }}
